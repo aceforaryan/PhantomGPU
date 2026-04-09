@@ -1,0 +1,11 @@
+# Arch Linux pkgbuild temporary directories
+/pkg/
+/src/
+
+# Arch Linux generated package files
+*.pkg.tar.zst
+*.pkg.tar.xz
+*.src.tar.gz
+
+# Any local test logs
+*.log

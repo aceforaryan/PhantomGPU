@@ -1,0 +1,161 @@
+#!/bin/bash
+
+# phantom-gpu
+# A universal script to completely "ghost" an NVIDIA GPU from the PCI bus to save power
+
+set -e
+
+FORCE=0
+
+if [ "$EUID" -ne 0 ]; then
+  echo "Please run as root (or use sudo)."
+  exit 1
+fi
+
+get_nvidia_pci() {
+    # Dynamically find the PCI address of the NVIDIA VGA/3D controller
+    # 10de is the vendor ID for NVIDIA
+    lspci -D -nn | grep -i "10de" | grep -E "VGA|3D" | awk '{print $1}' | head -n1 || true
+}
+
+show_help() {
+    echo "phantom-gpu - Completely disconnect and reconnect your NVIDIA GPU."
+    echo "Usage: phantom-gpu [COMMAND] [OPTIONS]"
+    echo "Commands:"
+    echo "  on        Reconnect the GPU and load NVIDIA modules"
+    echo "  off       Disconnect the GPU from the PCI bus"
+    echo "  status    Show the current status of the GPU"
+    echo ""
+    echo "Options:"
+    echo "  --force, -f   Force kill all apps using the GPU without prompting (for 'off' command)"
+}
+
+if [ $# -eq 0 ]; then
+    show_help
+    exit 1
+fi
+
+COMMAND=""
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -f|--force)
+            FORCE=1
+            shift
+            ;;
+        on|off|status|help|--help|-h)
+            COMMAND=$1
+            shift
+            ;;
+        *)
+            echo "Unknown command or option: $1"
+            show_help
+            exit 1
+            ;;
+    esac
+done
+
+if [ -z "$COMMAND" ]; then
+    show_help
+    exit 1
+fi
+
+NVIDIA_PCI=$(get_nvidia_pci)
+
+cmd_on() {
+    echo "Scanning PCI bus for ghosted devices..."
+    echo 1 > /sys/bus/pci/rescan
+    sleep 1
+
+    NVIDIA_PCI=$(get_nvidia_pci)
+    if [ -z "$NVIDIA_PCI" ]; then
+        echo "Error: Rescan failed, no NVIDIA GPU found. Is it physically installed?"
+        exit 1
+    fi
+
+    echo "Found NVIDIA GPU at $NVIDIA_PCI. Loading drivers..."
+    modprobe nvidia_uvm || true
+    modprobe nvidia_drm || true
+    modprobe nvidia_modeset || true
+    modprobe nvidia || true
+
+    echo "NVIDIA GPU ($NVIDIA_PCI) is now ONLINE."
+}
+
+cmd_off() {
+    if [ -z "$NVIDIA_PCI" ]; then
+        echo "NVIDIA GPU is already GHOSTED (Not found on PCI bus)."
+        exit 0
+    fi
+
+    # Check for processes using the GPU
+    if ls /dev/nvidia* 1> /dev/null 2>&1; then
+        if fuser /dev/nvidia* >/dev/null 2>&1; then
+            if [ "$FORCE" -eq 0 ]; then
+                echo -e "\nWARNING: The following processes are using the NVIDIA GPU:"
+                fuser -v /dev/nvidia*
+                echo ""
+                read -p "Do you want to FORCE KILL these processes? (y/N): " confirm </dev/tty
+                if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+                    echo "Aborting."
+                    exit 1
+                fi
+            fi
+            echo "Killing GPU processes..."
+            fuser -kv /dev/nvidia* >/dev/null 2>&1 || true
+            sleep 1
+        fi
+    fi
+
+    echo "Stopping nvidia-persistenced if active..."
+    if systemctl is-active --quiet nvidia-persistenced; then
+        systemctl stop nvidia-persistenced || true
+    fi
+
+    echo "Unloading NVIDIA kernel modules..."
+    modprobe -r nvidia_uvm nvidia_drm nvidia_modeset nvidia 2>/dev/null || true
+
+    echo "Ghosting device at $NVIDIA_PCI..."
+    if [ -e "/sys/bus/pci/devices/$NVIDIA_PCI/remove" ]; then
+        echo 1 > "/sys/bus/pci/devices/$NVIDIA_PCI/remove"
+        echo "NVIDIA GPU is now GHOSTED (Powered Down)."
+    else
+        echo "Error: Cannot remove device. Path not found."
+    fi
+}
+
+cmd_status() {
+    if [ -z "$NVIDIA_PCI" ]; then
+        echo "NVIDIA GPU PCI Address: Unknown (Currently Ghosted)"
+        echo "PCI Status: GHOSTED (Removed from Bus)"
+        echo "Driver Status: Unloaded"
+    else
+        echo "NVIDIA GPU PCI Address: $NVIDIA_PCI"
+        echo "PCI Status: ONLINE (Present on Bus)"
+        if lsmod | grep -q "^nvidia "; then
+            echo "Driver Status: Loaded"
+        else
+            echo "Driver Status: Unloaded"
+        fi
+    fi
+}
+
+case "$COMMAND" in
+    on)
+        cmd_on
+        ;;
+    off)
+        cmd_off
+        ;;
+    status)
+        cmd_status
+        ;;
+    help|--help|-h)
+        show_help
+        ;;
+    *)
+        echo "Unknown command: $COMMAND"
+        show_help
+        exit 1
+        ;;
+esac
