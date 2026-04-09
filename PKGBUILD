@@ -7,11 +7,12 @@ arch=('any')
 url="https://github.com/aceforaryan/PhantomGPU"
 license=('MIT')
 depends=('bash' 'psmisc' 'pciutils' 'kmod' 'systemd')
-source=("phantom-gpu"
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/aceforaryan/PhantomGPU/archive/refs/tags/v${pkgver}.tar.gz"
         "LICENSE")
 sha256sums=('SKIP' 'SKIP')
 
 package() {
-    install -Dm755 "${srcdir}/phantom-gpu" "${pkgdir}/usr/bin/phantom-gpu"
-    install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    cd "PhantomGPU-${pkgver}"
+    install -Dm755 "phantom-gpu" "${pkgdir}/usr/bin/phantom-gpu"
+    install -Dm644 "../LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }
