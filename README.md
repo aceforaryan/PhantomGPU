@@ -13,12 +13,11 @@ Other tools like `envycontrol` or `optimus-manager` often require a reboot or lo
 ## Installation
 
 ### Arch Linux (AUR)
-*(Coming soon to AUR! For now, build manually)*
+PhantomGPU is available on the AUR as `phantom-gpu`. You can install it using your favorite AUR helper:
 ```bash
-git clone https://github.com/aceforaryan/PhantomGPU.git
-cd PhantomGPU
-makepkg -si
+yay -S phantom-gpu
 ```
+*(or `paru -S phantom-gpu`)*
 
 ### Universal (Debian, Ubuntu, Fedora, etc.)
 ```bash
