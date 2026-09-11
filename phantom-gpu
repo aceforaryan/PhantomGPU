@@ -1,161 +1,625 @@
 #!/bin/bash
+#
+# phantom-gpu — dynamically disconnect/reconnect an NVIDIA dGPU via PCI/sysfs
+#
+# Removes the NVIDIA discrete GPU from the Linux PCI bus to save power,
+# and restores it on demand.  Intended for hybrid-graphics laptops where
+# the integrated GPU handles the primary display.
+#
+# Copyright (c) 2026 Aryan Kumar Mishra — MIT License
 
-# phantom-gpu
-# A universal script to completely "ghost" an NVIDIA GPU from the PCI bus to save power
-
-set -e
+readonly PG_VERSION="1.1.0"
+readonly PG_LOCKFILE="/run/lock/phantom-gpu.lock"
+readonly PG_STATEDIR="/run/phantom-gpu"
+readonly PG_NVIDIA_VENDOR="10de"
 
 FORCE=0
 
-if [ "$EUID" -ne 0 ]; then
-  echo "Please run as root (or use sudo)."
-  exit 1
-fi
+# ── Utility ──────────────────────────────────────────────────────────────────
 
-get_nvidia_pci() {
-    # Dynamically find the PCI address of the NVIDIA VGA/3D controller
-    # 10de is the vendor ID for NVIDIA
-    lspci -D -nn | grep -i "10de" | grep -E "VGA|3D" | awk '{print $1}' | head -n1 || true
+die() {
+    printf 'phantom-gpu: error: %s\n' "$*" >&2
+    exit 1
 }
+
+warn() {
+    printf 'phantom-gpu: warning: %s\n' "$*" >&2
+}
+
+info() {
+    printf '%s\n' "$*"
+}
+
+# ── Help / Version ───────────────────────────────────────────────────────────
 
 show_help() {
-    echo "phantom-gpu - Completely disconnect and reconnect your NVIDIA GPU."
-    echo "Usage: phantom-gpu [COMMAND] [OPTIONS]"
-    echo "Commands:"
-    echo "  on        Reconnect the GPU and load NVIDIA modules"
-    echo "  off       Disconnect the GPU from the PCI bus"
-    echo "  status    Show the current status of the GPU"
-    echo ""
-    echo "Options:"
-    echo "  --force, -f   Force kill all apps using the GPU without prompting (for 'off' command)"
+    cat <<'EOF'
+phantom-gpu - Disconnect and reconnect your NVIDIA GPU at the PCI level.
+
+Usage: phantom-gpu <command> [options]
+
+Commands:
+  off       Disconnect the GPU from the PCI bus (ghost it)
+  on        Reconnect the GPU and reload NVIDIA drivers
+  status    Show the current GPU state
+  help      Show this help message
+
+Options:
+  -f, --force     Kill GPU processes without prompting (for 'off')
+  -V, --version   Show version
+  -h, --help      Show this help message
+
+Examples:
+  sudo phantom-gpu off          # Ghost the NVIDIA GPU
+  sudo phantom-gpu off --force  # Ghost without process prompts
+  sudo phantom-gpu on           # Restore the NVIDIA GPU
+  sudo phantom-gpu status       # Check current state
+EOF
 }
 
-if [ $# -eq 0 ]; then
-    show_help
-    exit 1
-fi
+show_version() {
+    info "phantom-gpu $PG_VERSION"
+}
 
-COMMAND=""
+# ── Dependency checking ──────────────────────────────────────────────────────
 
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        -f|--force)
-            FORCE=1
-            shift
-            ;;
-        on|off|status|help|--help|-h)
-            COMMAND=$1
-            shift
-            ;;
-        *)
-            echo "Unknown command or option: $1"
-            show_help
-            exit 1
-            ;;
-    esac
-done
+require_cmd() {
+    local cmd="$1" pkg="$2"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        die "Required command '$cmd' not found. Install package '$pkg'."
+    fi
+}
 
-if [ -z "$COMMAND" ]; then
-    show_help
-    exit 1
-fi
+check_dependencies() {
+    require_cmd lspci pciutils
+    require_cmd modprobe kmod
+    require_cmd fuser psmisc
+    require_cmd flock util-linux
+}
 
-NVIDIA_PCI=$(get_nvidia_pci)
+# ── PCI address validation ──────────────────────────────────────────────────
 
-cmd_on() {
-    echo "Scanning PCI bus for ghosted devices..."
-    echo 1 > /sys/bus/pci/rescan
+# Validate that a string is a well-formed PCI BDF address (DDDD:BB:SS.F).
+validate_pci_address() {
+    local addr="$1"
+    if [[ ! "$addr" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]]; then
+        die "Invalid PCI address format: '$addr'"
+    fi
+}
+
+# ── GPU Discovery ───────────────────────────────────────────────────────────
+
+# Find the PCI address of the first NVIDIA VGA/3D controller.
+# Prints the address to stdout.  Returns 1 if none found.
+# Warns if multiple NVIDIA GPUs are detected.
+get_nvidia_gpu_address() {
+    local -a addrs
+    mapfile -t addrs < <(
+        lspci -D -n 2>/dev/null | awk '
+            tolower($2) ~ /^030[02]:$/ && tolower($3) ~ /^'"${PG_NVIDIA_VENDOR}"':/ {
+                print $1
+            }
+        '
+    )
+
+    if [[ ${#addrs[@]} -eq 0 ]]; then
+        return 1
+    fi
+
+    if [[ ${#addrs[@]} -gt 1 ]]; then
+        warn "Multiple NVIDIA GPUs detected: ${addrs[*]}"
+        warn "Operating on first device: ${addrs[0]}"
+    fi
+
+    printf '%s' "${addrs[0]}"
+}
+
+# Extract the PCI slot (domain:bus:slot) from a full PCI address.
+get_pci_slot() {
+    printf '%s' "${1%.*}"
+}
+
+# Find all PCI functions at a given slot that belong to NVIDIA.
+# Each line of output is one PCI address (e.g., 0000:01:00.0).
+get_slot_functions() {
+    local slot="$1"
+    local dev_path vendor
+
+    for dev_path in /sys/bus/pci/devices/"${slot}".*; do
+        [[ -e "$dev_path/vendor" ]] || continue
+        read -r vendor < "$dev_path/vendor" 2>/dev/null || continue
+        # Compare case-insensitively: sysfs typically reports 0x10de
+        if [[ "${vendor,,}" == "0x${PG_NVIDIA_VENDOR}" ]]; then
+            basename "$dev_path"
+        fi
+    done
+}
+
+# Collect device nodes associated with the NVIDIA GPU.
+# Arguments: PCI function addresses (e.g., 0000:01:00.0 0000:01:00.1).
+# Outputs one device path per line.
+get_nvidia_device_nodes() {
+    local func devname node_dir
+
+    # Standard NVIDIA character devices (specific names, not broad glob)
+    local dev
+    for dev in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm \
+               /dev/nvidia-uvm-tools /dev/nvidia-modeset; do
+        [[ -e "$dev" ]] && printf '%s\n' "$dev"
+    done
+
+    # DRM nodes associated with NVIDIA PCI functions (via sysfs)
+    for func in "$@"; do
+        local drm_dir="/sys/bus/pci/devices/${func}/drm"
+        [[ -d "$drm_dir" ]] || continue
+        for node_dir in "$drm_dir"/card* "$drm_dir"/renderD*; do
+            [[ -d "$node_dir" ]] || continue
+            devname=$(basename "$node_dir")
+            [[ -e "/dev/dri/${devname}" ]] && printf '%s\n' "/dev/dri/${devname}"
+        done
+    done
+}
+
+# ── Process handling ─────────────────────────────────────────────────────────
+
+# Return 0 if any process has an open fd on any of the listed device nodes.
+check_gpu_processes() {
+    [[ $# -eq 0 ]] && return 1
+    fuser "$@" >/dev/null 2>&1
+}
+
+# Print verbose information about processes using the device nodes.
+show_gpu_processes() {
+    [[ $# -eq 0 ]] && return
+    fuser -v "$@" 2>&1 || true
+}
+
+# Gracefully terminate processes: SIGTERM first, then escalate to SIGKILL.
+terminate_gpu_processes() {
+    [[ $# -eq 0 ]] && return 0
+
+    info "Sending SIGTERM to GPU processes..."
+    fuser -k -TERM "$@" >/dev/null 2>&1 || true
+
+    # Wait up to 5 seconds for graceful exit
+    local i
+    for i in 1 2 3 4 5; do
+        sleep 1
+        if ! fuser "$@" >/dev/null 2>&1; then
+            info "GPU processes terminated gracefully."
+            return 0
+        fi
+    done
+
+    # Escalate to SIGKILL
+    warn "Processes remain after SIGTERM; sending SIGKILL..."
+    fuser -k "$@" >/dev/null 2>&1 || true
     sleep 1
 
-    NVIDIA_PCI=$(get_nvidia_pci)
-    if [ -z "$NVIDIA_PCI" ]; then
-        echo "Error: Rescan failed, no NVIDIA GPU found. Is it physically installed?"
-        exit 1
+    if fuser "$@" >/dev/null 2>&1; then
+        die "Unable to terminate all GPU processes. Aborting."
     fi
 
-    echo "Found NVIDIA GPU at $NVIDIA_PCI. Loading drivers..."
-    modprobe nvidia_uvm || true
-    modprobe nvidia_drm || true
-    modprobe nvidia_modeset || true
-    modprobe nvidia || true
-
-    echo "NVIDIA GPU ($NVIDIA_PCI) is now ONLINE."
+    info "GPU processes terminated."
 }
 
-cmd_off() {
-    if [ -z "$NVIDIA_PCI" ]; then
-        echo "NVIDIA GPU is already GHOSTED (Not found on PCI bus)."
-        exit 0
+# ── Module handling ──────────────────────────────────────────────────────────
+
+# Return 0 if any nvidia kernel module is loaded.
+nvidia_modules_loaded() {
+    lsmod 2>/dev/null | grep -q "^nvidia"
+}
+
+# Unload all NVIDIA modules.  Dies if modules remain loaded, since
+# PCI device removal with active drivers is unsafe.
+unload_nvidia_modules() {
+    if ! nvidia_modules_loaded; then
+        info "NVIDIA kernel modules already unloaded."
+        return 0
     fi
 
-    # Check for processes using the GPU
-    if ls /dev/nvidia* 1> /dev/null 2>&1; then
-        if fuser /dev/nvidia* >/dev/null 2>&1; then
-            if [ "$FORCE" -eq 0 ]; then
-                echo -e "\nWARNING: The following processes are using the NVIDIA GPU:"
-                fuser -v /dev/nvidia*
-                echo ""
-                read -p "Do you want to FORCE KILL these processes? (y/N): " confirm </dev/tty
-                if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-                    echo "Aborting."
-                    exit 1
-                fi
+    info "Unloading NVIDIA kernel modules..."
+
+    # Remove in dependency order: leaf modules first, base last.
+    local mod
+    for mod in nvidia_uvm nvidia_drm nvidia_modeset nvidia; do
+        if lsmod | grep -q "^${mod} "; then
+            if ! modprobe -r "$mod" 2>/dev/null; then
+                warn "Could not unload module: $mod"
             fi
-            echo "Killing GPU processes..."
-            fuser -kv /dev/nvidia* >/dev/null 2>&1 || true
+        fi
+    done
+
+    # Hard gate: verify all nvidia modules are gone before PCI removal.
+    if nvidia_modules_loaded; then
+        local remaining
+        remaining=$(lsmod | awk '/^nvidia/{ printf "%s ", $1 }')
+        die "NVIDIA modules still loaded: ${remaining}— cannot safely remove PCI device. Close all GPU applications first."
+    fi
+
+    info "NVIDIA kernel modules unloaded successfully."
+}
+
+# Load NVIDIA modules in dependency order.  Returns 1 on critical failure.
+load_nvidia_modules() {
+    info "Loading NVIDIA kernel modules..."
+
+    # Base module is mandatory; modprobe resolves its own dependencies.
+    if ! modprobe nvidia 2>/dev/null; then
+        warn "Could not load 'nvidia' module."
+        return 1
+    fi
+
+    # Optional dependent modules — may not be installed on every system.
+    modprobe nvidia_modeset 2>/dev/null || true
+    modprobe nvidia_drm     2>/dev/null || true
+    modprobe nvidia_uvm     2>/dev/null || true
+
+    # Verify at least the base module is present.
+    if ! lsmod | grep -q "^nvidia "; then
+        warn "'nvidia' module not visible in lsmod after loading."
+        return 1
+    fi
+
+    info "NVIDIA kernel modules loaded."
+}
+
+# ── Service handling ─────────────────────────────────────────────────────────
+
+has_systemctl() {
+    command -v systemctl >/dev/null 2>&1
+}
+
+# Stop nvidia-persistenced and record that it was active so cmd_on can
+# restore it.  Handles both systemd and standalone daemon.
+stop_nvidia_persistenced() {
+    local was_active=0
+
+    if has_systemctl && systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+        was_active=1
+        info "Stopping nvidia-persistenced service..."
+        systemctl stop nvidia-persistenced 2>/dev/null || warn "Could not stop nvidia-persistenced."
+    else
+        # Non-systemd fallback: check PID file or pidof
+        local pid=""
+        if [[ -r /run/nvidia-persistenced/nvidia-persistenced.pid ]]; then
+            read -r pid < /run/nvidia-persistenced/nvidia-persistenced.pid 2>/dev/null || true
+        fi
+        if [[ -z "$pid" ]] && command -v pidof >/dev/null 2>&1; then
+            pid=$(pidof nvidia-persistenced 2>/dev/null) || true
+        fi
+        if [[ -n "$pid" ]]; then
+            was_active=1
+            info "Stopping nvidia-persistenced (PID: $pid)..."
+            # Word splitting intentional — pidof may return multiple PIDs
+            kill $pid 2>/dev/null || true
             sleep 1
         fi
     fi
 
-    echo "Stopping nvidia-persistenced if active..."
-    if systemctl is-active --quiet nvidia-persistenced; then
-        systemctl stop nvidia-persistenced || true
+    if [[ "$was_active" -eq 1 ]]; then
+        mkdir -p "$PG_STATEDIR" 2>/dev/null || true
+        touch "$PG_STATEDIR/persistenced-was-active" 2>/dev/null || true
+    fi
+}
+
+# Restart nvidia-persistenced if it was previously stopped by cmd_off.
+restore_nvidia_persistenced() {
+    [[ -f "$PG_STATEDIR/persistenced-was-active" ]] || return 0
+
+    info "Restoring nvidia-persistenced..."
+    if has_systemctl; then
+        systemctl start nvidia-persistenced 2>/dev/null || warn "Could not restart nvidia-persistenced."
+    elif command -v nvidia-persistenced >/dev/null 2>&1; then
+        nvidia-persistenced 2>/dev/null || warn "Could not restart nvidia-persistenced."
     fi
 
-    echo "Unloading NVIDIA kernel modules..."
-    modprobe -r nvidia_uvm nvidia_drm nvidia_modeset nvidia 2>/dev/null || true
+    rm -f "$PG_STATEDIR/persistenced-was-active" 2>/dev/null || true
+}
 
-    echo "Ghosting device at $NVIDIA_PCI..."
-    if [ -e "/sys/bus/pci/devices/$NVIDIA_PCI/remove" ]; then
-        echo 1 > "/sys/bus/pci/devices/$NVIDIA_PCI/remove"
-        echo "NVIDIA GPU is now GHOSTED (Powered Down)."
-    else
-        echo "Error: Cannot remove device. Path not found."
+# ── Lock management ─────────────────────────────────────────────────────────
+
+# Acquire an exclusive lock for state-changing operations.
+# Uses fd 9 and flock; automatically released on process exit.
+acquire_lock() {
+    local lockdir
+    lockdir=$(dirname "$PG_LOCKFILE")
+    mkdir -p "$lockdir" 2>/dev/null || true
+
+    exec 9>"$PG_LOCKFILE"
+    if ! flock -n 9; then
+        die "Another phantom-gpu operation is in progress."
     fi
+}
+
+# ── PCI Operations ──────────────────────────────────────────────────────────
+
+# Remove a single PCI device via sysfs.  Returns 0 on success or if already
+# absent; returns 1 if removal fails.
+remove_pci_device() {
+    local addr="$1"
+    local remove_path="/sys/bus/pci/devices/${addr}/remove"
+
+    if [[ ! -e "$remove_path" ]]; then
+        # Already gone — not an error.
+        return 0
+    fi
+
+    if ! echo 1 > "$remove_path" 2>/dev/null; then
+        warn "Failed to write to $remove_path for device $addr."
+        return 1
+    fi
+
+    # Brief settle time for kernel to process removal
+    sleep 0.2
+
+    if [[ -e "/sys/bus/pci/devices/${addr}" ]]; then
+        warn "PCI function $addr still present after removal attempt."
+        return 1
+    fi
+
+    return 0
+}
+
+# Trigger a global PCI bus rescan.
+rescan_pci_bus() {
+    if ! echo 1 > /sys/bus/pci/rescan 2>/dev/null; then
+        die "Failed to trigger PCI bus rescan. Check permissions."
+    fi
+}
+
+# ── Commands ────────────────────────────────────────────────────────────────
+
+cmd_off() {
+    local gpu_addr slot
+    local -a all_functions device_nodes
+
+    # 1. Detect GPU
+    if ! gpu_addr=$(get_nvidia_gpu_address); then
+        info "NVIDIA GPU is already GHOSTED (not found on PCI bus)."
+        exit 0
+    fi
+    validate_pci_address "$gpu_addr"
+
+    slot=$(get_pci_slot "$gpu_addr")
+
+    # 2. Enumerate all PCI functions at the GPU's slot (VGA, Audio, USB, etc.)
+    mapfile -t all_functions < <(get_slot_functions "$slot")
+    if [[ ${#all_functions[@]} -eq 0 ]]; then
+        die "No NVIDIA PCI functions found at slot $slot despite detecting $gpu_addr."
+    fi
+
+    info "NVIDIA GPU at $gpu_addr — ${#all_functions[@]} PCI function(s) at slot $slot"
+
+    # 3. Discover device nodes for process checking (before module unload)
+    mapfile -t device_nodes < <(get_nvidia_device_nodes "${all_functions[@]}")
+
+    # 4. Handle processes using the GPU
+    if [[ ${#device_nodes[@]} -gt 0 ]] && check_gpu_processes "${device_nodes[@]}"; then
+        if [[ "$FORCE" -eq 0 ]]; then
+            printf '\n'
+            warn "The following processes are using the NVIDIA GPU:"
+            show_gpu_processes "${device_nodes[@]}"
+            printf '\n'
+
+            local confirm=""
+            if ! read -r -p "Terminate these processes and proceed? (y/N): " confirm </dev/tty 2>/dev/null; then
+                die "GPU is in use and no terminal is available for confirmation. Use --force."
+            fi
+            if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+                info "Aborted by user."
+                exit 1
+            fi
+        fi
+
+        terminate_gpu_processes "${device_nodes[@]}"
+    fi
+
+    # 5. Stop nvidia-persistenced (saves state for restoration on 'on')
+    stop_nvidia_persistenced
+
+    # 6. Unload NVIDIA kernel modules — hard gate; aborts if modules remain,
+    #    since PCI removal with active drivers is unsafe.
+    unload_nvidia_modules
+
+    # 7. Remove ALL PCI functions at this slot (VGA + Audio + USB + ...)
+    info "Removing PCI functions at slot $slot..."
+    local func fail=0
+    for func in "${all_functions[@]}"; do
+        if ! remove_pci_device "$func"; then
+            fail=1
+        fi
+    done
+    if [[ "$fail" -ne 0 ]]; then
+        die "Failed to remove one or more PCI functions at slot $slot. System may be in a partial state."
+    fi
+
+    # 8. Final verification
+    if get_nvidia_gpu_address >/dev/null 2>&1; then
+        warn "NVIDIA GPU still detectable after removal — ghosting may be incomplete."
+        exit 1
+    fi
+
+    info "NVIDIA GPU at slot $slot is now GHOSTED (removed from PCI bus)."
+}
+
+cmd_on() {
+    local gpu_addr
+
+    # 1. If GPU is already present, just ensure modules are loaded.
+    if gpu_addr=$(get_nvidia_gpu_address 2>/dev/null); then
+        info "NVIDIA GPU already present at $gpu_addr."
+        if ! nvidia_modules_loaded; then
+            load_nvidia_modules || warn "Some modules could not be loaded."
+        fi
+        restore_nvidia_persistenced
+        info "NVIDIA GPU ($gpu_addr) is ONLINE."
+        exit 0
+    fi
+
+    # 2. Rescan PCI bus with retry and progressive backoff.
+    local attempt max_attempts=3
+    for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
+        info "Scanning PCI bus (attempt ${attempt}/${max_attempts})..."
+        rescan_pci_bus
+        sleep "$attempt"   # 1 s, 2 s, 3 s
+
+        if gpu_addr=$(get_nvidia_gpu_address 2>/dev/null); then
+            break
+        fi
+
+        if (( attempt < max_attempts )); then
+            info "GPU not yet detected, retrying..."
+        fi
+    done
+
+    if [[ -z "$gpu_addr" ]]; then
+        die "PCI rescan complete but no NVIDIA GPU found. Is the GPU physically present?"
+    fi
+
+    validate_pci_address "$gpu_addr"
+    info "Found NVIDIA GPU at $gpu_addr."
+
+    # 3. Load NVIDIA modules
+    if ! load_nvidia_modules; then
+        warn "Module loading incomplete — GPU functionality may be limited."
+    fi
+
+    # 4. Restore nvidia-persistenced if it was previously active
+    restore_nvidia_persistenced
+
+    info "NVIDIA GPU ($gpu_addr) is now ONLINE."
 }
 
 cmd_status() {
-    if [ -z "$NVIDIA_PCI" ]; then
-        echo "NVIDIA GPU PCI Address: Unknown (Currently Ghosted)"
-        echo "PCI Status: GHOSTED (Removed from Bus)"
-        echo "Driver Status: Unloaded"
+    local gpu_addr
+
+    if ! gpu_addr=$(get_nvidia_gpu_address 2>/dev/null); then
+        info "NVIDIA GPU Status:     GHOSTED (not on PCI bus)"
+        info "Driver:                N/A"
+        return 0
+    fi
+
+    validate_pci_address "$gpu_addr"
+    local slot
+    slot=$(get_pci_slot "$gpu_addr")
+
+    info "NVIDIA GPU Address:    $gpu_addr"
+
+    # PCI functions
+    local -a all_functions
+    mapfile -t all_functions < <(get_slot_functions "$slot")
+    info "PCI Functions:         ${#all_functions[@]} (${all_functions[*]})"
+    info "PCI Status:            ONLINE"
+
+    # Bound driver (via sysfs symlink)
+    local driver_link="/sys/bus/pci/devices/${gpu_addr}/driver"
+    if [[ -L "$driver_link" ]]; then
+        local drv
+        drv=$(basename "$(readlink "$driver_link" 2>/dev/null)") || drv="unknown"
+        info "Bound Driver:          $drv"
     else
-        echo "NVIDIA GPU PCI Address: $NVIDIA_PCI"
-        echo "PCI Status: ONLINE (Present on Bus)"
-        if lsmod | grep -q "^nvidia "; then
-            echo "Driver Status: Loaded"
-        else
-            echo "Driver Status: Unloaded"
-        fi
+        info "Bound Driver:          (none)"
+    fi
+
+    # Loaded nvidia modules
+    if nvidia_modules_loaded; then
+        local mods
+        mods=$(lsmod | awk '/^nvidia/{ printf "%s ", $1 }')
+        info "NVIDIA Modules:        $mods"
+    else
+        info "NVIDIA Modules:        (none loaded)"
+    fi
+
+    # PCI power state (if available)
+    local pstate_path="/sys/bus/pci/devices/${gpu_addr}/power_state"
+    if [[ -r "$pstate_path" ]]; then
+        local pstate
+        read -r pstate < "$pstate_path" 2>/dev/null || pstate="unknown"
+        info "Power State:           $pstate"
+    fi
+
+    # GPU process usage
+    local -a device_nodes
+    mapfile -t device_nodes < <(get_nvidia_device_nodes "${all_functions[@]}")
+    if [[ ${#device_nodes[@]} -gt 0 ]] && check_gpu_processes "${device_nodes[@]}"; then
+        info "GPU In Use:            Yes"
+    else
+        info "GPU In Use:            No"
+    fi
+
+    # Persistence daemon
+    if has_systemctl && systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+        info "Persistence Daemon:    Active"
+    else
+        info "Persistence Daemon:    Inactive"
     fi
 }
 
-case "$COMMAND" in
-    on)
-        cmd_on
-        ;;
-    off)
-        cmd_off
-        ;;
-    status)
-        cmd_status
-        ;;
-    help|--help|-h)
-        show_help
-        ;;
-    *)
-        echo "Unknown command: $COMMAND"
+# ── Main ────────────────────────────────────────────────────────────────────
+
+main() {
+    local COMMAND=""
+
+    # ── Argument parsing ──
+    if [[ $# -eq 0 ]]; then
         show_help
         exit 1
-        ;;
-esac
+    fi
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--force)
+                FORCE=1
+                shift
+                ;;
+            -V|--version)
+                show_version
+                exit 0
+                ;;
+            -h|--help|help)
+                show_help
+                exit 0
+                ;;
+            on|off|status)
+                COMMAND="$1"
+                shift
+                ;;
+            *)
+                printf 'Unknown command or option: %s\n' "$1" >&2
+                show_help
+                exit 1
+                ;;
+        esac
+    done
+
+    if [[ -z "$COMMAND" ]]; then
+        show_help
+        exit 1
+    fi
+
+    # ── Root check (after help/version so those work without root) ──
+    if [[ "$EUID" -ne 0 ]]; then
+        die "This tool must be run as root (or with sudo)."
+    fi
+
+    # ── Dependency check ──
+    check_dependencies
+
+    # ── Exclusive lock for state-changing commands ──
+    case "$COMMAND" in
+        on|off) acquire_lock ;;
+    esac
+
+    # ── Dispatch ──
+    case "$COMMAND" in
+        on)     cmd_on     ;;
+        off)    cmd_off    ;;
+        status) cmd_status ;;
+    esac
+}
+
+# Allow sourcing for testing without executing main.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
