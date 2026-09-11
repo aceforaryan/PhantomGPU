@@ -13,7 +13,7 @@ pkgbase = phantom-gpu
 	depends = util-linux
 	source = phantom-gpu-1.1.0.tar.gz::https://github.com/aceforaryan/PhantomGPU/archive/refs/tags/v1.1.0.tar.gz
 	source = LICENSE
-	sha256sums = SKIP
-	sha256sums = SKIP
+	sha256sums = 62a825fa9869c54657e6bfccad9bf00935bed04f0ac9134e10620af2afff19c3
+	sha256sums = 9696a4b9b422f1345af95c8d4dccc0a643909355c60d6802c253d3fa1338af88
 
 pkgname = phantom-gpu
